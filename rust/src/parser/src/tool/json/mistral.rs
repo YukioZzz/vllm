@@ -151,6 +151,9 @@ impl MistralJsonArrayToolParser {
                 self.active_tool_index = None;
                 self.mode = Mode::Text;
             }
+            JsonToolCallEvent::ToolCallArgumentsStart => {
+                unreachable!("Mistral parses the name and arguments header together")
+            }
         }
         Ok(())
     }

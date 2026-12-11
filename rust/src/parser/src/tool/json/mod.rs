@@ -62,6 +62,7 @@ pub(crate) enum JsonToolCallWhitespace {
 enum JsonToolCallMode {
     Text,
     Header,
+    ArgumentsStart,
     Arguments { json_scan: JsonObjectScanState },
 }
 
@@ -70,6 +71,7 @@ pub(crate) enum JsonToolCallEvent {
     Text { len: usize },
     ToolCallStart,
     ToolCallHeader { function_name: String },
+    ToolCallArgumentsStart,
     Arguments { len: usize },
     ToolCallDelimiter,
     ToolCallEnd,
@@ -115,7 +117,9 @@ impl JsonToolCallParser {
         let mut output = ToolParserOutput::default();
         match &self.mode {
             JsonToolCallMode::Text => output.push_text(&self.buffer),
-            JsonToolCallMode::Header | JsonToolCallMode::Arguments { .. } => {
+            JsonToolCallMode::Header
+            | JsonToolCallMode::ArgumentsStart
+            | JsonToolCallMode::Arguments { .. } => {
                 return Err(ToolParserError::IncompleteToolCall {
                     parser: self.config.parser_name,
                 });
@@ -140,14 +144,17 @@ impl JsonToolCallParser {
                 let tool_index = self.emitted_tool_count;
                 self.emitted_tool_count += 1;
                 self.active_tool_index = Some(tool_index);
-                self.mode = JsonToolCallMode::Arguments {
-                    json_scan: JsonObjectScanState::default(),
-                };
+                self.mode = JsonToolCallMode::ArgumentsStart;
                 output.push_call(ToolCallDelta {
                     tool_index,
                     name: Some(function_name),
                     arguments: String::new(),
                 });
+            }
+            JsonToolCallEvent::ToolCallArgumentsStart => {
+                self.mode = JsonToolCallMode::Arguments {
+                    json_scan: JsonObjectScanState::default(),
+                };
             }
             JsonToolCallEvent::Arguments { len: consumed_len } => {
                 let Some(tool_index) = self.active_tool_index else {
@@ -190,7 +197,10 @@ fn parse_next_json_tool_call_event(
 ) -> ModalResult<JsonToolCallEvent> {
     match mode {
         JsonToolCallMode::Text => parse_text_event(input, config),
-        JsonToolCallMode::Header => tool_call_header_event(input, config),
+        JsonToolCallMode::Header => tool_call_name(input, config)
+            .map(|function_name| JsonToolCallEvent::ToolCallHeader { function_name }),
+        JsonToolCallMode::ArgumentsStart => tool_call_arguments_start(input, config)
+            .map(|()| JsonToolCallEvent::ToolCallArgumentsStart),
         JsonToolCallMode::Arguments { json_scan } => {
             parse_arguments_event(input, json_scan, config)
         }
@@ -231,6 +241,19 @@ pub(crate) fn tool_call_header_event(
     input: &mut JsonToolInput<'_>,
     config: JsonToolCallConfig,
 ) -> ModalResult<JsonToolCallEvent> {
+    (
+        |input: &mut JsonToolInput<'_>| tool_call_name(input, config),
+        |input: &mut JsonToolInput<'_>| tool_call_arguments_start(input, config),
+    )
+        .map(|(function_name, ())| JsonToolCallEvent::ToolCallHeader { function_name })
+        .parse_next(input)
+}
+
+/// Parse a complete function name without waiting for the arguments key.
+fn tool_call_name(
+    input: &mut JsonToolInput<'_>,
+    config: JsonToolCallConfig,
+) -> ModalResult<String> {
     let (function_name,) = seq!(
         _: ws0,
         _: literal("{"),
@@ -240,6 +263,18 @@ pub(crate) fn tool_call_header_event(
         _: literal(":"),
         _: ws0,
         json_str,
+    )
+    .context(StrContext::Label(config.parser_name))
+    .parse_next(input)?;
+    Ok(function_name)
+}
+
+/// Validate the separator and arguments key before streaming the value.
+fn tool_call_arguments_start(
+    input: &mut JsonToolInput<'_>,
+    config: JsonToolCallConfig,
+) -> ModalResult<()> {
+    seq!(
         _: ws0,
         _: literal(","),
         _: ws0,
@@ -248,10 +283,9 @@ pub(crate) fn tool_call_header_event(
         _: literal(":"),
         _: ws0,
     )
+    .void()
     .context(StrContext::Label(config.parser_name))
-    .parse_next(input)?;
-
-    Ok(JsonToolCallEvent::ToolCallHeader { function_name })
+    .parse_next(input)
 }
 
 /// Parse a configured JSON object key.
@@ -424,6 +458,68 @@ mod tests {
         }
         output.append(parser.finish().unwrap());
         output.coalesce()
+    }
+
+    #[test]
+    fn tool_name_streams_before_arguments_header_without_waiting_for_lookahead() {
+        let mut parser = JsonToolCallParser::new(DELIMITED_CONFIG);
+        let mut output = ToolParserOutput::default();
+        parser
+            .parse_into(
+                DecodedText::unattributed(r#"<tool_calls>{"function":"get_"#),
+                &mut output,
+            )
+            .unwrap();
+        assert!(output.calls().is_empty());
+        parser.parse_into(DecodedText::unattributed("weather\""), &mut output).unwrap();
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
+        assert!(output.calls()[0].arguments.is_empty());
+        assert!(parser.finish().is_err());
+
+        for chunk in [
+            ",",
+            "\"parameters\"",
+            ":",
+            "{",
+            "\"city\":\"Paris\"",
+            "}}",
+            "</tool_calls>",
+        ] {
+            parser.parse_into(DecodedText::unattributed(chunk), &mut output).unwrap();
+        }
+        output.append(parser.finish().unwrap());
+        let output = output.coalesce();
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].arguments, r#"{"city":"Paris"}"#);
+    }
+
+    #[test]
+    fn early_name_keeps_arguments_header_validation_and_reset() {
+        for suffix in [
+            r#";"parameters":{}"#,
+            r#","wrong":{}"#,
+            r#","parameters" {}"#,
+        ] {
+            let mut parser = JsonToolCallParser::new(DELIMITED_CONFIG);
+            let mut output = ToolParserOutput::default();
+            parser
+                .parse_into(
+                    DecodedText::unattributed(r#"<tool_calls>{"function":"f""#),
+                    &mut output,
+                )
+                .unwrap();
+            assert_eq!(output.calls().len(), 1);
+            assert!(parser.parse_into(DecodedText::unattributed(suffix), &mut output).is_err());
+            assert!(output.calls()[0].arguments.is_empty());
+            parser.reset();
+            let recovered = collect_chunks(
+                &mut parser,
+                &[r#"<tool_calls>{"function":"g","parameters":{}}</tool_calls>"#],
+            );
+            assert_eq!(recovered.calls()[0].tool_index, 0);
+            assert_eq!(recovered.calls()[0].name.as_deref(), Some("g"));
+        }
     }
 
     #[test]
